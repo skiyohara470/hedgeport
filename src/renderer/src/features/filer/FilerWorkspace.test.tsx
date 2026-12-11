@@ -441,6 +441,9 @@ describe('FilerWorkspace ファイル操作', () => {
         batchUpload: overrides.batchUpload ?? vi.fn().mockResolvedValue(ok),
         batchDeleteRemote: overrides.batchDeleteRemote ?? vi.fn().mockResolvedValue(ok),
         batchDeleteLocal: overrides.batchDeleteLocal ?? vi.fn().mockResolvedValue(ok),
+        getDroppedFilePath: overrides.getDroppedFilePath ?? vi.fn().mockReturnValue('/external/report.txt'),
+        moveEntries: overrides.moveEntries ?? vi.fn().mockResolvedValue(ok),
+        copyDroppedLocal: overrides.copyDroppedLocal ?? vi.fn().mockResolvedValue(ok),
         paste: overrides.paste ?? vi.fn().mockResolvedValue(ok),
         openLocalPath: overrides.openLocalPath ?? vi.fn().mockResolvedValue(undefined),
         revealInFolder: overrides.revealInFolder ?? vi.fn().mockResolvedValue(undefined),
@@ -472,6 +475,72 @@ describe('FilerWorkspace ファイル操作', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Show local files' }))
     await screen.findByText('draft.txt')
   }
+
+  const dragData = () => {
+    const types: string[] = []
+    return { types, files: [] as File[], setData: (type: string) => types.push(type), effectAllowed: '', dropEffect: '' }
+  }
+
+  it('複数選択をフォルダへドロップして同じペイン内で移動する', async () => {
+    const moveEntries = vi.fn().mockResolvedValue({ succeeded: 2, failures: [] })
+    await renderWorkspace({ moveEntries, listStorage: vi.fn().mockResolvedValue([
+      { name: 'a.txt', path: '/a.txt', type: 'file' },
+      { name: 'b.txt', path: '/b.txt', type: 'file' },
+      { name: 'folder', path: '/folder', type: 'directory' },
+    ]) })
+    fireEvent.click(screen.getByLabelText('Select a.txt'))
+    fireEvent.click(screen.getByLabelText('Select b.txt'))
+    const dataTransfer = dragData()
+    fireEvent.dragStart(screen.getByText('a.txt').closest('tr')!, { dataTransfer })
+    fireEvent.dragOver(screen.getByText('folder'), { dataTransfer })
+    expect(screen.getByText('folder').closest('tr')!.className).toContain('drop-target')
+    fireEvent.drop(screen.getByText('folder'), { dataTransfer })
+    await waitFor(() => expect(moveEntries).toHaveBeenCalledWith({ kind: 'remote', target: expect.objectContaining({ id: target.id }), directory: '/folder', items: [{ path: '/a.txt', type: 'file' }, { path: '/b.txt', type: 'file' }] }))
+  })
+
+  it('左右のペイン間のドロップは転送する', async () => {
+    const batchUpload = vi.fn().mockResolvedValue({ succeeded: 1, failures: [] })
+    await renderWorkspace({ batchUpload })
+    const dataTransfer = dragData()
+    fireEvent.dragStart(screen.getByText('draft.txt').closest('tr')!, { dataTransfer })
+    fireEvent.drop(document.querySelector('.file-table-scroll')!, { dataTransfer })
+    await waitFor(() => expect(batchUpload).toHaveBeenCalledWith(expect.objectContaining({ id: target.id }), [{ path: '/work/draft.txt', type: 'file' }], '/', expect.any(String)))
+  })
+
+  it('リモートからローカルへのドロップはダウンロードする', async () => {
+    const batchDownload = vi.fn().mockResolvedValue({ succeeded: 1, failures: [] })
+    await renderWorkspace({ batchDownload })
+    const dataTransfer = dragData()
+    fireEvent.dragStart(screen.getByText('a.txt').closest('tr')!, { dataTransfer })
+    fireEvent.drop(document.querySelectorAll('.file-table-scroll')[1], { dataTransfer })
+    await waitFor(() => expect(batchDownload).toHaveBeenCalledWith(expect.objectContaining({ id: target.id }), [{ path: '/a.txt', type: 'file' }], '/work', expect.any(String)))
+  })
+
+  it('OS のファイルをローカルへドロップするとコピーする', async () => {
+    const copyDroppedLocal = vi.fn().mockResolvedValue({ succeeded: 1, failures: [] })
+    await renderWorkspace({ copyDroppedLocal })
+    fireEvent.drop(document.querySelectorAll('.file-table-scroll')[1], { dataTransfer: { types: ['Files'], files: [new File(['hello'], 'report.txt')] } })
+    await waitFor(() => expect(copyDroppedLocal).toHaveBeenCalledWith(['/external/report.txt'], '/work'))
+  })
+
+  it('転送中の追加ドロップは受け付けない', async () => {
+    const batchUpload = vi.fn().mockReturnValue(new Promise(() => {}))
+    await renderWorkspace({ batchUpload })
+    const dataTransfer = { types: ['Files'], files: [new File(['hello'], 'report.txt')] }
+    const list = document.querySelector('.file-table-scroll')!
+    fireEvent.drop(list, { dataTransfer })
+    await waitFor(() => expect(batchUpload).toHaveBeenCalledTimes(1))
+    fireEvent.drop(list, { dataTransfer })
+    expect(batchUpload).toHaveBeenCalledTimes(1)
+  })
+
+  it('OS のファイルをフォルダにドロップしてアップロードする', async () => {
+    const batchUpload = vi.fn().mockResolvedValue({ succeeded: 1, failures: [] })
+    await renderWorkspace({ batchUpload, listStorage: vi.fn().mockResolvedValue([{ name: 'folder', path: '/folder', type: 'directory' }]) })
+    const dataTransfer = { types: ['Files'], files: [new File(['hello'], 'report.txt')] }
+    fireEvent.drop(screen.getByText('folder'), { dataTransfer })
+    await waitFor(() => expect(batchUpload).toHaveBeenCalledWith(expect.objectContaining({ id: target.id }), ['/external/report.txt'], '/folder', expect.any(String)))
+  })
 
   it('リモートファイルをローカルの現在ディレクトリへ一括ダウンロードする', async () => {
     const batchDownload = vi.fn().mockResolvedValue({ succeeded: 1, failures: [] })
