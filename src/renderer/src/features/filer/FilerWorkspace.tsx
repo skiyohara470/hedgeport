@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type DragEvent,
   type KeyboardEvent,
   type MouseEvent,
   type PointerEvent,
@@ -452,6 +453,10 @@ function sortEntries(entries: StorageEntry[], key: SortKey, direction: SortDirec
  * 検索、ソート、複数選択、コンテキストメニューをローカル state で持つ。
  * メニュー項目は呼び出し側（ペイン）が `menuItemsFor` で組み立てて渡す。
  */
+const FILE_DRAG_TYPE = 'application/x-hedgeport-entries'
+type FileDragStart = (kind: PaneKind, entries: StorageEntry[]) => void
+type FileDrop = (kind: PaneKind, directory: string, files: File[]) => void
+
 function FileTable({
   entries,
   directoryKey,
@@ -464,10 +469,16 @@ function FileTable({
   isBucketListRoot = false,
   showHiddenFiles = false,
   onOpenDirectory,
+  onDragEntries,
+  onDropEntries,
+  onEndDrag,
   onFocusPane,
   onAction = () => undefined,
   onOpenWith = () => undefined,
 }: {
+  onDragEntries?: FileDragStart
+  onDropEntries?: FileDrop
+  onEndDrag?: () => void
   entries: StorageEntry[]
   directoryKey: string
   paneKind: PaneKind
@@ -484,6 +495,7 @@ function FileTable({
   onOpenWith?: OpenWithHandler
 }) {
   const { t, language } = useTranslation()
+  const [dropDirectory, setDropDirectory] = useState<string | null>(null)
   const [selection, setSelection] = useState(emptySelection)
   const [query, setQuery] = useState('')
   const [sortKey, setSortKey] = useState<SortKey>('name')
@@ -513,6 +525,14 @@ function FileTable({
     () => visibleEntries.filter((entry) => selection.selectedPaths.has(entry.path)),
     [visibleEntries, selection.selectedPaths]
   )
+  const acceptsDrop = (event: DragEvent): boolean =>
+    !busy && Boolean(onDropEntries) && (!isBucketListRoot ||
+      Boolean((event.target as Element).closest('[data-drop-directory]'))) &&
+    Array.from(event.dataTransfer.types).some((type) => type === FILE_DRAG_TYPE || type === 'Files')
+
+  const dropTarget = (event: DragEvent): string =>
+    (event.target as Element).closest<HTMLElement>('[data-drop-directory]')?.dataset.dropDirectory ?? directoryKey
+
   const actionContext: ActionContext = {
     paneKind,
     selection: selectionEntries,
@@ -736,7 +756,33 @@ function FileTable({
           ))}
         </div>
       </div>
-      <div className="file-table-scroll">
+      <div
+        className={`file-table-scroll${dropDirectory === directoryKey ? ' drop-target' : ''}`}
+        onDragOver={(event) => {
+          // ブラウザによるファイルの表示を防ぎ、受理できないドロップは拒否する。
+          event.preventDefault()
+          event.dataTransfer.dropEffect = acceptsDrop(event)
+            ? (event.dataTransfer.types.includes(`${FILE_DRAG_TYPE}-${paneKind}`) ? 'move' : 'copy') : 'none'
+          if (acceptsDrop(event)) setDropDirectory(dropTarget(event))
+        }}
+        onDragLeave={(event) => {
+          if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
+            setDropDirectory(null)
+          }
+        }}
+        onDrop={(event) => {
+          event.preventDefault()
+          setDropDirectory(null)
+          if (!acceptsDrop(event)) return
+          onFocusPane?.()
+          onDropEntries?.(paneKind, dropTarget(event), Array.from(event.dataTransfer.files))
+        }}
+      >
+        {dropDirectory !== null && parentPath(directoryKey) && !(paneKind === 'remote' && s3FoldersHaveNoModifiedDate && parentPath(directoryKey) === '/') && (
+          <div className={dropDirectory === parentPath(directoryKey) ? 'drop-parent drop-target' : 'drop-parent'} data-drop-directory={parentPath(directoryKey)!}>
+            ↑ {t('pane.parent')}
+          </div>
+        )}
         {visibleEntries.length === 0 ? (
           <p className="pane-message">
             {normalizedQuery ? t('pane.noSearchMatch') : isBucketListRoot ? t('pane.noBuckets') : t('pane.emptyDir')}
@@ -784,9 +830,19 @@ function FileTable({
                 return (
                   <tr
                     key={entry.path}
-                    className={[entry.type === 'directory' ? 'directory-row' : '', selected ? 'selected-row' : '']
+                    className={[entry.type === 'directory' ? 'directory-row' : '', selected ? 'selected-row' : '', dropDirectory === entry.path ? 'drop-target' : '']
                       .filter(Boolean)
                       .join(' ')}
+                    draggable={!busy && !isBucketListRoot && Boolean(onDragEntries)}
+                    data-drop-directory={entry.type === 'directory' ? entry.path : undefined}
+                    onDragStart={(event) => {
+                      if (busy || isBucketListRoot || !onDragEntries) { event.preventDefault(); return }
+                      event.dataTransfer.setData(FILE_DRAG_TYPE, 'entries')
+                      event.dataTransfer.setData(`${FILE_DRAG_TYPE}-${paneKind}`, 'entries')
+                      event.dataTransfer.effectAllowed = 'copyMove'
+                      onDragEntries(paneKind, selected ? selectionEntries : [entry])
+                    }}
+                    onDragEnd={() => { setDropDirectory(null); onEndDrag?.() }}
                     aria-selected={selected}
                     title={t('table.doubleClickToOpen')}
                     onClick={(event) => select(event, entry.path)}
@@ -915,6 +971,9 @@ export const RemoteFilePane = forwardRef<
   PaneHandle,
   {
     target: ConnectionTarget
+    onDragEntries?: FileDragStart
+    onDropEntries?: FileDrop
+    onEndDrag?: () => void
     onAction?: ActionHandler
     onCurrentPathChange?: (path: string) => void
     onFocusPane?: () => void
@@ -929,6 +988,9 @@ export const RemoteFilePane = forwardRef<
 >(function RemoteFilePane(
   {
     target,
+    onDragEntries,
+    onDropEntries,
+    onEndDrag,
     onAction = () => undefined,
     onCurrentPathChange,
     onFocusPane,
@@ -1128,6 +1190,9 @@ export const RemoteFilePane = forwardRef<
           showHiddenFiles={showHiddenFiles}
           onOpenDirectory={(entryPath) => void loadDirectory(entryPath, 'push')}
           onFocusPane={onFocusPane}
+          onDragEntries={onDragEntries}
+          onDropEntries={onDropEntries}
+          onEndDrag={onEndDrag}
           onAction={onAction}
           onOpenWith={onOpenWith}
         />
@@ -1145,6 +1210,9 @@ const LocalFilePane = forwardRef<
   {
     target: ConnectionTarget
     onRememberPath: (path: string) => void
+    onDragEntries?: FileDragStart
+    onDropEntries?: FileDrop
+    onEndDrag?: () => void
     onAction?: ActionHandler
     onOpenWith?: OpenWithHandler
     onFocusPane?: () => void
@@ -1158,6 +1226,9 @@ const LocalFilePane = forwardRef<
   {
     target,
     onRememberPath,
+    onDragEntries,
+    onDropEntries,
+    onEndDrag,
     onAction = () => undefined,
     onOpenWith,
     onFocusPane,
@@ -1336,6 +1407,9 @@ const LocalFilePane = forwardRef<
           showHiddenFiles={showHiddenFiles}
           onOpenDirectory={(entryPath) => void loadDirectory(entryPath, 'push')}
           onFocusPane={onFocusPane}
+          onDragEntries={onDragEntries}
+          onDropEntries={onDropEntries}
+          onEndDrag={onEndDrag}
           onAction={onAction}
           onOpenWith={onOpenWith}
         />
@@ -1767,9 +1841,64 @@ export function FilerWorkspace({
     })()
   }
 
-  /**
-   * 選択ローカルファイル群をリモートの現在ディレクトリへ一括アップロードする。
-   */
+  // 一覧外や読み込み中へのドロップでも Electron がファイルを開かないようにする。
+  useEffect(() => {
+    const preventFileNavigation = (event: globalThis.DragEvent): void => {
+      if (Array.from(event.dataTransfer?.types ?? []).includes('Files')) event.preventDefault()
+    }
+    window.addEventListener('dragover', preventFileNavigation)
+    window.addEventListener('drop', preventFileNavigation)
+    return () => {
+      window.removeEventListener('dragover', preventFileNavigation)
+      window.removeEventListener('drop', preventFileNavigation)
+    }
+  }, [])
+
+  const draggedEntries = useRef<{
+    kind: PaneKind
+    target: ConnectionTarget | null
+    entries: StorageEntry[]
+  } | null>(null)
+  const startFileDrag: FileDragStart = (kind, entries) => {
+    draggedEntries.current = { kind, target: kind === 'remote' ? activeTarget : null, entries }
+  }
+  const handleFileDrop: FileDrop = (kind, directory, files) => {
+    if (transfer.busy || !activeTarget || editor || nameDialog) return
+    const dragged = draggedEntries.current
+    draggedEntries.current = null
+    const target = activeTarget
+    const reload = (): void => {
+      setRemoteReloadToken((value) => value + 1)
+      setLocalReloadToken((value) => value + 1)
+    }
+    if (files.length > 0) {
+      try {
+        const paths = files.map((file) => window.hedgeport.getDroppedFilePath(file)).filter(Boolean)
+        if (!paths.length) return
+        void runBatch('status.uploading', 'status.uploaded', paths.length,
+          (transferId) => kind === 'remote'
+            ? window.hedgeport.batchUpload(target, paths, directory, transferId)
+            : window.hedgeport.copyDroppedLocal(paths, directory), reload)
+      } catch (error) {
+        setTransfer({ busy: false, status: null, error: { raw: error instanceof Error ? error.message : t('error.operationFailed') } })
+      }
+      return
+    }
+    if (!dragged || !dragged.entries.length) return
+    const items = dragged.entries.map(({ path, type }) => ({ path, type }))
+    if (dragged.kind === kind && (kind === 'local' || dragged.target?.id === target.id)) {
+      void runBatch('status.moving', 'status.moved', items.length,
+        () => window.hedgeport.moveEntries({ kind, target: kind === 'remote' ? target : null, items, directory }), reload)
+    } else if (dragged.kind === 'local' && kind === 'remote') {
+      void runBatch('status.uploading', 'status.uploaded', items.length,
+        (transferId) => window.hedgeport.batchUpload(target, items, directory, transferId), reload)
+    } else if (dragged.kind === 'remote' && kind === 'local' && dragged.target) {
+      void runBatch('status.downloading', 'status.downloaded', items.length,
+        (transferId) => window.hedgeport.batchDownload(dragged.target!, items, directory, transferId), reload)
+    }
+  }
+
+  /** 選択ローカルファイル群をリモートの現在ディレクトリへ一括アップロードする。 */
   const handleUpload = (selection: StorageEntry[]): void => {
     if (!activeTarget || selection.length === 0) return
     const target = activeTarget
@@ -2605,13 +2734,16 @@ export function FilerWorkspace({
             key={`${tabs.activeId}-${activeTarget.id}`}
             ref={remotePaneRef}
             target={activeTarget}
+            onDragEntries={startFileDrag}
+            onDropEntries={handleFileDrop}
+            onEndDrag={() => { draggedEntries.current = null }}
             onAction={handleRemoteAction}
             onOpenWith={(mode, entry) => handleOpenWith('remote', mode, entry)}
             onCurrentPathChange={setRemoteDir}
             onFocusPane={() => setFocusedPane('remote')}
             canDownloadToLocal={showLocalFiles && Boolean(localDir)}
             hasClipboard={Boolean(clipboard && clipboard.entries.length > 0)}
-            busy={transfer.busy}
+            busy={transfer.busy || Boolean(editor) || Boolean(nameDialog)}
             keyboardActive={focusedPane === 'remote' && !editor && !nameDialog}
             showHiddenFiles={settings.showHiddenFiles}
             reloadToken={remoteReloadToken}
@@ -2636,11 +2768,14 @@ export function FilerWorkspace({
                   ref={localPaneRef}
                   target={activeTarget}
                   onRememberPath={rememberLocalPath}
+                  onDragEntries={startFileDrag}
+                  onDropEntries={handleFileDrop}
+                  onEndDrag={() => { draggedEntries.current = null }}
                   onAction={handleLocalAction}
                   onOpenWith={(mode, entry) => handleOpenWith('local', mode, entry)}
                   onFocusPane={() => setFocusedPane('local')}
                   hasClipboard={Boolean(clipboard && clipboard.entries.length > 0)}
-                  busy={transfer.busy}
+                  busy={transfer.busy || Boolean(editor) || Boolean(nameDialog)}
                   keyboardActive={focusedPane === 'local' && !editor && !nameDialog}
                   showHiddenFiles={settings.showHiddenFiles}
                   reloadToken={localReloadToken}

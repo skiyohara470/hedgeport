@@ -178,3 +178,11 @@ export interface PasteRequest {
   source: { kind: PaneKind; target: ConnectionTarget | null }
   destination: { kind: PaneKind; target: ConnectionTarget | null; directory: string }
 }
+
+/** 同一ペイン内の移動要求。接続方式の差は main の provider で吸収する。 */
+export interface MoveRequest {
+  kind: PaneKind
+  target: ConnectionTarget | null
+  items: BatchItem[]
+  directory: string
+}

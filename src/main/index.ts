@@ -1,3 +1,4 @@
+import { copyDroppedLocal, moveEntries } from './moveEntries'
 import { isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { app, BrowserWindow, ipcMain, shell } from 'electron'
@@ -348,6 +349,8 @@ app.whenReady().then(() => {
       })
   )
   // アプリ内クリップボードの貼り付け（remote/local 4 組合せ）。
+  ipcMain.handle('local:drop-copy', (_event, paths: unknown, directory: unknown) => copyDroppedLocal(paths, directory))
+  ipcMain.handle('storage:move', (_event, request: unknown) => moveEntries(request))
   ipcMain.handle('clipboard:paste', (_event, request: PasteRequest) => pasteEntries(request))
   // ローカルファイル / ディレクトリを OS 既定アプリで開く。openPath は失敗時に非空文字列を返すので例外化する。
   ipcMain.handle('local:open-path', async (_event, path: string) => {
