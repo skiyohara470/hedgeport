@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { createDefaultSettings } from '../../../../shared/settings'
+import type { StorageEntry } from '../../../../shared/storage'
 import type { ConnectionTarget } from '../connection/connectionTypes'
 import {
   calculateSplitRatio,
@@ -33,6 +34,18 @@ const target: ConnectionTarget = {
   port: 22,
   username: 'user',
   rootPath: '/exports',
+}
+
+/**
+ * 表示中のファイル名をテーブルの行順で取得する。
+ *
+ * @param container 調べるペイン（省略時は画面全体）
+ * @returns 表示順のファイル名
+ */
+function visibleFileNames(container: HTMLElement = document.body): string[] {
+  return Array.from(container.querySelectorAll<HTMLTableRowElement>('tbody tr')).map(
+    (row) => row.cells[1].textContent?.trim() ?? ''
+  )
 }
 
 describe('RemoteFilePane', () => {
@@ -326,6 +339,111 @@ describe('RemoteFilePane', () => {
     expect(screen.getAllByRole('row')[3].textContent).toContain('alpha.txt')
   })
 
+  it('ディレクトリを開くと更新日時の新しい順で表示する', async () => {
+    const listStorage = vi
+      .fn()
+      .mockResolvedValueOnce([
+        { name: 'older-dir', path: '/older-dir', type: 'directory', modifiedAt: '2026-01-01T00:00:00.000Z' },
+        { name: 'middle.txt', path: '/middle.txt', type: 'file', modifiedAt: '2026-06-01T00:00:00.000Z' },
+        { name: 'newer.txt', path: '/newer.txt', type: 'file', modifiedAt: '2026-12-01T00:00:00.000Z' },
+      ])
+      .mockResolvedValueOnce([
+        { name: 'old.txt', path: '/older-dir/old.txt', type: 'file', modifiedAt: '2025-01-01T00:00:00.000Z' },
+        { name: 'new.txt', path: '/older-dir/new.txt', type: 'file', modifiedAt: '2026-01-01T00:00:00.000Z' },
+      ])
+    Object.defineProperty(window, 'hedgeport', { configurable: true, value: { listStorage } })
+
+    render(<RemoteFilePane target={target} />)
+
+    expect(await screen.findByText('older-dir')).toBeTruthy()
+    expect(visibleFileNames()).toEqual(['newer.txt', 'middle.txt', 'older-dir'])
+    expect(screen.getByRole('columnheader', { name: /Modified/ }).getAttribute('aria-sort')).toBe('descending')
+
+    fireEvent.click(screen.getByRole('button', { name: /Name/ }))
+    expect(visibleFileNames()[0]).toBe('older-dir')
+    fireEvent.click(screen.getByRole('button', { name: /Modified/ }))
+    expect(visibleFileNames()).toEqual(['newer.txt', 'middle.txt', 'older-dir'])
+    fireEvent.click(screen.getByRole('button', { name: /Name/ }))
+    fireEvent.doubleClick(screen.getByText('older-dir').closest('tr')!)
+
+    expect(await screen.findByText('new.txt')).toBeTruthy()
+    expect(visibleFileNames()).toEqual(['new.txt', 'old.txt'])
+    expect(screen.getByRole('columnheader', { name: /Modified/ }).getAttribute('aria-sort')).toBe('descending')
+  })
+
+  it('リモート一覧の再読み込み後も選んだソート順を維持する', async () => {
+    const entries: StorageEntry[] = [
+      { name: 'alpha.txt', path: '/alpha.txt', type: 'file', modifiedAt: '2026-01-01T00:00:00.000Z' },
+      { name: 'beta.txt', path: '/beta.txt', type: 'file', modifiedAt: '2026-12-01T00:00:00.000Z' },
+    ]
+    let resolveReload: (value: StorageEntry[]) => void = () => undefined
+    const pendingReload = new Promise<StorageEntry[]>((resolve) => {
+      resolveReload = resolve
+    })
+    const listStorage = vi
+      .fn()
+      .mockResolvedValueOnce(entries)
+      .mockImplementationOnce(() => pendingReload)
+    Object.defineProperty(window, 'hedgeport', { configurable: true, value: { listStorage } })
+
+    render(<RemoteFilePane target={target} />)
+
+    expect(await screen.findByText('alpha.txt')).toBeTruthy()
+    expect(visibleFileNames()).toEqual(['beta.txt', 'alpha.txt'])
+    fireEvent.click(screen.getByRole('button', { name: /Name/ }))
+    expect(visibleFileNames()).toEqual(['alpha.txt', 'beta.txt'])
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reload directory' }))
+    expect(await screen.findByText('Loading remote files...')).toBeTruthy()
+    resolveReload([...entries].reverse())
+
+    await waitFor(() => expect(visibleFileNames()).toEqual(['alpha.txt', 'beta.txt']))
+    expect(screen.getByRole('columnheader', { name: /Name/ }).getAttribute('aria-sort')).toBe('ascending')
+  })
+
+  it('ローカル一覧の再読み込み後も選んだソート順を維持する', async () => {
+    const initialEntries: StorageEntry[] = [
+      { name: 'alpha.txt', path: '/work/alpha.txt', type: 'file', modifiedAt: '2026-01-01T00:00:00.000Z' },
+      { name: 'beta.txt', path: '/work/beta.txt', type: 'file', modifiedAt: '2026-06-01T00:00:00.000Z' },
+    ]
+    const listLocal = vi
+      .fn()
+      .mockResolvedValueOnce({ path: '/work', parentPath: '/', entries: initialEntries })
+      .mockResolvedValueOnce({
+        path: '/work',
+        parentPath: '/',
+        entries: [
+          { name: 'gamma.txt', path: '/work/gamma.txt', type: 'file', modifiedAt: '2026-12-01T00:00:00.000Z' },
+          ...initialEntries,
+        ],
+      })
+    Object.defineProperty(window, 'hedgeport', {
+      configurable: true,
+      value: { listStorage: vi.fn().mockResolvedValue([]), listLocal },
+    })
+    render(
+      <FilerWorkspace
+        target={{ ...target, lastLocalPath: '/work' }}
+        targets={[target]}
+        onSaveTarget={vi.fn()}
+        onDeleteTarget={vi.fn()}
+        onDisconnect={vi.fn()}
+      />
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show local files' }))
+    const localPane = screen.getByText('Local files').closest<HTMLElement>('.file-pane')!
+    expect(await within(localPane).findByText('alpha.txt')).toBeTruthy()
+    expect(visibleFileNames(localPane)).toEqual(['beta.txt', 'alpha.txt'])
+    fireEvent.click(within(localPane).getByRole('button', { name: /Name/ }))
+    expect(visibleFileNames(localPane)).toEqual(['alpha.txt', 'beta.txt'])
+
+    fireEvent.click(within(localPane).getByRole('button', { name: 'Reload directory' }))
+    expect(await within(localPane).findByText('gamma.txt')).toBeTruthy()
+    expect(visibleFileNames(localPane)).toEqual(['alpha.txt', 'beta.txt', 'gamma.txt'])
+    expect(within(localPane).getByRole('columnheader', { name: /Name/ }).getAttribute('aria-sort')).toBe('ascending')
+  })
+
   it('S3 は初期ページで bucket をディレクトリ表示し、root では mutation を無効化する', async () => {
     const s3Target: ConnectionTarget = {
       id: 's3-1',
@@ -441,6 +559,9 @@ describe('FilerWorkspace ファイル操作', () => {
         batchUpload: overrides.batchUpload ?? vi.fn().mockResolvedValue(ok),
         batchDeleteRemote: overrides.batchDeleteRemote ?? vi.fn().mockResolvedValue(ok),
         batchDeleteLocal: overrides.batchDeleteLocal ?? vi.fn().mockResolvedValue(ok),
+        getDroppedFilePath: overrides.getDroppedFilePath ?? vi.fn().mockReturnValue('/external/report.txt'),
+        moveEntries: overrides.moveEntries ?? vi.fn().mockResolvedValue(ok),
+        copyDroppedLocal: overrides.copyDroppedLocal ?? vi.fn().mockResolvedValue(ok),
         paste: overrides.paste ?? vi.fn().mockResolvedValue(ok),
         openLocalPath: overrides.openLocalPath ?? vi.fn().mockResolvedValue(undefined),
         revealInFolder: overrides.revealInFolder ?? vi.fn().mockResolvedValue(undefined),
@@ -472,6 +593,72 @@ describe('FilerWorkspace ファイル操作', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Show local files' }))
     await screen.findByText('draft.txt')
   }
+
+  const dragData = () => {
+    const types: string[] = []
+    return { types, files: [] as File[], setData: (type: string) => types.push(type), effectAllowed: '', dropEffect: '' }
+  }
+
+  it('複数選択をフォルダへドロップして同じペイン内で移動する', async () => {
+    const moveEntries = vi.fn().mockResolvedValue({ succeeded: 2, failures: [] })
+    await renderWorkspace({ moveEntries, listStorage: vi.fn().mockResolvedValue([
+      { name: 'a.txt', path: '/a.txt', type: 'file' },
+      { name: 'b.txt', path: '/b.txt', type: 'file' },
+      { name: 'folder', path: '/folder', type: 'directory' },
+    ]) })
+    fireEvent.click(screen.getByLabelText('Select a.txt'))
+    fireEvent.click(screen.getByLabelText('Select b.txt'))
+    const dataTransfer = dragData()
+    fireEvent.dragStart(screen.getByText('a.txt').closest('tr')!, { dataTransfer })
+    fireEvent.dragOver(screen.getByText('folder'), { dataTransfer })
+    expect(screen.getByText('folder').closest('tr')!.className).toContain('drop-target')
+    fireEvent.drop(screen.getByText('folder'), { dataTransfer })
+    await waitFor(() => expect(moveEntries).toHaveBeenCalledWith({ kind: 'remote', target: expect.objectContaining({ id: target.id }), directory: '/folder', items: [{ path: '/a.txt', type: 'file' }, { path: '/b.txt', type: 'file' }] }))
+  })
+
+  it('左右のペイン間のドロップは転送する', async () => {
+    const batchUpload = vi.fn().mockResolvedValue({ succeeded: 1, failures: [] })
+    await renderWorkspace({ batchUpload })
+    const dataTransfer = dragData()
+    fireEvent.dragStart(screen.getByText('draft.txt').closest('tr')!, { dataTransfer })
+    fireEvent.drop(document.querySelector('.file-table-scroll')!, { dataTransfer })
+    await waitFor(() => expect(batchUpload).toHaveBeenCalledWith(expect.objectContaining({ id: target.id }), [{ path: '/work/draft.txt', type: 'file' }], '/', expect.any(String)))
+  })
+
+  it('リモートからローカルへのドロップはダウンロードする', async () => {
+    const batchDownload = vi.fn().mockResolvedValue({ succeeded: 1, failures: [] })
+    await renderWorkspace({ batchDownload })
+    const dataTransfer = dragData()
+    fireEvent.dragStart(screen.getByText('a.txt').closest('tr')!, { dataTransfer })
+    fireEvent.drop(document.querySelectorAll('.file-table-scroll')[1], { dataTransfer })
+    await waitFor(() => expect(batchDownload).toHaveBeenCalledWith(expect.objectContaining({ id: target.id }), [{ path: '/a.txt', type: 'file' }], '/work', expect.any(String)))
+  })
+
+  it('OS のファイルをローカルへドロップするとコピーする', async () => {
+    const copyDroppedLocal = vi.fn().mockResolvedValue({ succeeded: 1, failures: [] })
+    await renderWorkspace({ copyDroppedLocal })
+    fireEvent.drop(document.querySelectorAll('.file-table-scroll')[1], { dataTransfer: { types: ['Files'], files: [new File(['hello'], 'report.txt')] } })
+    await waitFor(() => expect(copyDroppedLocal).toHaveBeenCalledWith(['/external/report.txt'], '/work'))
+  })
+
+  it('転送中の追加ドロップは受け付けない', async () => {
+    const batchUpload = vi.fn().mockReturnValue(new Promise(() => {}))
+    await renderWorkspace({ batchUpload })
+    const dataTransfer = { types: ['Files'], files: [new File(['hello'], 'report.txt')] }
+    const list = document.querySelector('.file-table-scroll')!
+    fireEvent.drop(list, { dataTransfer })
+    await waitFor(() => expect(batchUpload).toHaveBeenCalledTimes(1))
+    fireEvent.drop(list, { dataTransfer })
+    expect(batchUpload).toHaveBeenCalledTimes(1)
+  })
+
+  it('OS のファイルをフォルダにドロップしてアップロードする', async () => {
+    const batchUpload = vi.fn().mockResolvedValue({ succeeded: 1, failures: [] })
+    await renderWorkspace({ batchUpload, listStorage: vi.fn().mockResolvedValue([{ name: 'folder', path: '/folder', type: 'directory' }]) })
+    const dataTransfer = { types: ['Files'], files: [new File(['hello'], 'report.txt')] }
+    fireEvent.drop(screen.getByText('folder'), { dataTransfer })
+    await waitFor(() => expect(batchUpload).toHaveBeenCalledWith(expect.objectContaining({ id: target.id }), ['/external/report.txt'], '/folder', expect.any(String)))
+  })
 
   it('リモートファイルをローカルの現在ディレクトリへ一括ダウンロードする', async () => {
     const batchDownload = vi.fn().mockResolvedValue({ succeeded: 1, failures: [] })

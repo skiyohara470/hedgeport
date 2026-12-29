@@ -1814,3 +1814,15 @@ tbody tr.selected-row td {
   justify-content: flex-end;
   margin-bottom: 4px;
 }
+
+/* ドロップ先を一覧とフォルダ行の両方で示す。 */
+.file-table-scroll.drop-target,
+tr.drop-target,
+.drop-parent.drop-target {
+  outline: 2px solid var(--c-accent);
+  outline-offset: -2px;
+  background: color-mix(in srgb, var(--c-accent) 15%, transparent);
+}
+tr[draggable='true'] { cursor: grab; }
+
+.drop-parent { padding: 12px; }

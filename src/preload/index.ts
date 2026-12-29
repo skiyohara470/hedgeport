@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
+import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron'
 
 import type { ConnectionDraft, ConnectionTarget } from '../shared/connections'
 import { isHistoryDirection, type HistoryDirection } from '../shared/navigation'
@@ -18,6 +18,7 @@ import type {
   ExternalEditSession,
   OpenMode,
   PasteRequest,
+  MoveRequest,
   ReadEncoding,
   TextDocument,
   TextEncoding,
@@ -127,6 +128,9 @@ const api = {
     ipcRenderer.on('storage:transfer-progress', handler)
     return () => ipcRenderer.removeListener('storage:transfer-progress', handler)
   },
+  copyDroppedLocal: (paths: string[], directory: string): Promise<BatchOperationResult> => ipcRenderer.invoke('local:drop-copy', paths, directory),
+  getDroppedFilePath: (file: File): string => webUtils.getPathForFile(file),
+  moveEntries: (request: MoveRequest): Promise<BatchOperationResult> => ipcRenderer.invoke('storage:move', request),
   paste: (request: PasteRequest): Promise<BatchOperationResult> => ipcRenderer.invoke('clipboard:paste', request),
   openLocalPath: (path: string): Promise<void> => ipcRenderer.invoke('local:open-path', path),
   openLocalPathInVSCode: (path: string): Promise<void> => ipcRenderer.invoke('local:open-in-vscode', path),

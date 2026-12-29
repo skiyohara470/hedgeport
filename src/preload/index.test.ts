@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { exposeMock, invokeMock, sendMock, onMock, removeListenerMock } = vi.hoisted(() => ({
+const { exposeMock, invokeMock, sendMock, onMock, removeListenerMock, droppedPathMock } = vi.hoisted(() => ({
+  droppedPathMock: vi.fn(),
   exposeMock: vi.fn(),
   invokeMock: vi.fn(),
   sendMock: vi.fn(),
@@ -10,6 +11,7 @@ const { exposeMock, invokeMock, sendMock, onMock, removeListenerMock } = vi.hois
 }))
 
 vi.mock('electron', () => ({
+  webUtils: { getPathForFile: droppedPathMock },
   contextBridge: { exposeInMainWorld: exposeMock },
   ipcRenderer: { invoke: invokeMock, send: sendMock, on: onMock, removeListener: removeListenerMock },
 }))
@@ -31,6 +33,20 @@ describe('preload api', () => {
     vi.resetModules()
     // contextIsolation 有効時の経路（contextBridge 公開）を通す。
     Object.defineProperty(process, 'contextIsolated', { value: true, configurable: true })
+  })
+
+  it('ドロップした File は webUtils で解決し、移動とコピーは専用 IPC へ渡す', async () => {
+    await import('./index')
+    const api = exposeMock.mock.calls[0][1]
+    const file = new File(['contents'], 'a.txt')
+    droppedPathMock.mockReturnValue('/drop/a.txt')
+    expect(api.getDroppedFilePath(file)).toBe('/drop/a.txt')
+    expect(droppedPathMock).toHaveBeenCalledWith(file)
+    const request = { kind: 'local', target: null, directory: '/dest', items: [{ path: '/drop/a.txt', type: 'file' }] }
+    api.moveEntries(request)
+    expect(invokeMock).toHaveBeenCalledWith('storage:move', request)
+    api.copyDroppedLocal(['/drop/a.txt'], '/dest')
+    expect(invokeMock).toHaveBeenCalledWith('local:drop-copy', ['/drop/a.txt'], '/dest')
   })
 
   it('window へ公開する API がファイル転送 IPC を正しい channel と引数で呼ぶ', async () => {

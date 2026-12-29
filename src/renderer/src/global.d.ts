@@ -16,6 +16,7 @@ import type {
   ExternalEditSession,
   OpenMode,
   PasteRequest,
+  MoveRequest,
   ReadEncoding,
   TextDocument,
   TextEncoding,
@@ -78,6 +79,9 @@ declare global {
       transferId?: string
     ) => Promise<BatchOperationResult>
     onBatchTransferProgress: (listener: (progress: BatchTransferProgress) => void) => () => void
+    copyDroppedLocal: (paths: string[], directory: string) => Promise<BatchOperationResult>
+    getDroppedFilePath: (file: File) => string
+    moveEntries: (request: MoveRequest) => Promise<BatchOperationResult>
     paste: (request: PasteRequest) => Promise<BatchOperationResult>
     openLocalPath: (path: string) => Promise<void>
     openLocalPathInVSCode: (path: string) => Promise<void>
