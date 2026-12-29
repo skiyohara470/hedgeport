@@ -374,6 +374,13 @@ export function resizeEditorRect(start: EditorRect, dx: number, dy: number, view
 
 type SortKey = 'name' | 'size' | 'modifiedAt'
 type SortDirection = 'asc' | 'desc'
+/** 再読み込み中に FileTable が外れても各ペインで保持するソート状態。 */
+interface SortState {
+  key: SortKey
+  direction: SortDirection
+}
+
+const DEFAULT_SORT: SortState = { key: 'modifiedAt', direction: 'desc' }
 
 interface ContextMenuState {
   x: number
@@ -421,7 +428,12 @@ function compareValues(left: string | number, right: string | number): number {
 }
 
 /**
- * ディレクトリ優先を保ちながら、指定列と方向で一覧をソートする。
+ * 指定列と方向で一覧をソートする。
+ *
+ * @param entries 並び替えるエントリ
+ * @param key ソート対象の列
+ * @param direction ソート方向
+ * @returns 並び替えた新しい配列
  */
 function sortEntries(entries: StorageEntry[], key: SortKey, direction: SortDirection): StorageEntry[] {
   const multiplier = direction === 'asc' ? 1 : -1
@@ -449,18 +461,35 @@ function sortEntries(entries: StorageEntry[], key: SortKey, direction: SortDirec
 }
 
 /**
- * 単一ペイン分のファイル一覧テーブル。
- * 検索、ソート、複数選択、コンテキストメニューをローカル state で持つ。
- * メニュー項目は呼び出し側（ペイン）が `menuItemsFor` で組み立てて渡す。
+ * 列見出しを押した後のソート状態を求める。更新日時は新しい順を最初に選ぶ。
+ *
+ * @param current 現在のソート状態
+ * @param key 押された列
+ * @returns 次のソート状態
  */
+function nextSortState(current: SortState, key: SortKey): SortState {
+  if (current.key !== key) return { key, direction: key === 'modifiedAt' ? 'desc' : 'asc' }
+  return { key, direction: current.direction === 'asc' ? 'desc' : 'asc' }
+}
+
 const FILE_DRAG_TYPE = 'application/x-hedgeport-entries'
 type FileDragStart = (kind: PaneKind, entries: StorageEntry[]) => void
 type FileDrop = (kind: PaneKind, directory: string, files: File[]) => void
 
+/**
+ * 単一ペイン分のファイル一覧テーブル。
+ * 検索、複数選択、コンテキストメニューをローカル state で持ち、ソート状態はペインから受け取る。
+ * メニュー項目はアクション定義から組み立てる。
+ *
+ * @param props 一覧データ、ソート状態と操作ハンドラ
+ * @returns ファイル一覧と操作 UI
+ */
 function FileTable({
   entries,
   directoryKey,
   paneKind,
+  sort,
+  onToggleSort,
   busy = false,
   canDownloadToLocal = false,
   hasClipboard = false,
@@ -482,6 +511,8 @@ function FileTable({
   entries: StorageEntry[]
   directoryKey: string
   paneKind: PaneKind
+  sort: SortState
+  onToggleSort: (key: SortKey) => void
   busy?: boolean
   canDownloadToLocal?: boolean
   hasClipboard?: boolean
@@ -498,8 +529,7 @@ function FileTable({
   const [dropDirectory, setDropDirectory] = useState<string | null>(null)
   const [selection, setSelection] = useState(emptySelection)
   const [query, setQuery] = useState('')
-  const [sortKey, setSortKey] = useState<SortKey>('name')
-  const [sortDirection, setSortDirection] = useState<SortDirection>('asc')
+  const { key: sortKey, direction: sortDirection } = sort
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
   // Open… の開き方選択モーダル対象（単一ファイル）。
   const [openModeFor, setOpenModeFor] = useState<StorageEntry | null>(null)
@@ -564,8 +594,6 @@ function FileTable({
   useEffect(() => {
     setSelection(emptySelection())
     setQuery('')
-    setSortKey('name')
-    setSortDirection('asc')
     setContextMenu(null)
     setOpenModeFor(null)
   }, [directoryKey])
@@ -627,14 +655,6 @@ function FileTable({
       return
     }
     onAction('open', [entry])
-  }
-
-  /**
-   * 同じ列を再度押した時だけ昇順/降順を反転する。
-   */
-  const toggleSort = (key: SortKey): void => {
-    setSortDirection((currentDirection) => (sortKey === key ? (currentDirection === 'asc' ? 'desc' : 'asc') : 'asc'))
-    setSortKey(key)
   }
 
   /**
@@ -803,19 +823,19 @@ function FileTable({
                   </label>
                 </th>
                 <th aria-sort={ariaSortValue('name', sortKey, sortDirection)}>
-                  <button className="sort-button" type="button" onClick={() => toggleSort('name')}>
+                  <button className="sort-button" type="button" onClick={() => onToggleSort('name')}>
                     {t('table.name')}
                     <span aria-hidden="true">{sortKey === 'name' ? (sortDirection === 'asc' ? '↑' : '↓') : '↕'}</span>
                   </button>
                 </th>
                 <th aria-sort={ariaSortValue('size', sortKey, sortDirection)}>
-                  <button className="sort-button" type="button" onClick={() => toggleSort('size')}>
+                  <button className="sort-button" type="button" onClick={() => onToggleSort('size')}>
                     {t('table.size')}
                     <span aria-hidden="true">{sortKey === 'size' ? (sortDirection === 'asc' ? '↑' : '↓') : '↕'}</span>
                   </button>
                 </th>
                 <th aria-sort={ariaSortValue('modifiedAt', sortKey, sortDirection)}>
-                  <button className="sort-button" type="button" onClick={() => toggleSort('modifiedAt')}>
+                  <button className="sort-button" type="button" onClick={() => onToggleSort('modifiedAt')}>
                     {t('table.modified')}
                     <span aria-hidden="true">
                       {sortKey === 'modifiedAt' ? (sortDirection === 'asc' ? '↑' : '↓') : '↕'}
@@ -1011,6 +1031,7 @@ export const RemoteFilePane = forwardRef<
   const [isLoading, setIsLoading] = useState(true)
   const [backStack, setBackStack] = useState<string[]>([])
   const [forwardStack, setForwardStack] = useState<string[]>([])
+  const [sort, setSort] = useState<SortState>(DEFAULT_SORT)
   const pathRef = useRef(path)
   // 履歴とガード状態は ref でも保持し、連続入力（burst）でも同期的に最新値で判定・更新する。
   const backStackRef = useRef<string[]>([])
@@ -1051,6 +1072,8 @@ export const RemoteFilePane = forwardRef<
       pathRef.current = nextPath
       setPath(nextPath)
       setEntries(nextEntries)
+      // 同じパスの再読み込みでは選択中のソートを維持し、移動時だけ初期化する。
+      if (currentPath !== nextPath) setSort(DEFAULT_SORT)
       // 親が転送先（アップロード先）を決められるよう、現在のリモートディレクトリを伝える。
       onCurrentPathChange?.(nextPath)
     } catch (reason) {
@@ -1068,6 +1091,7 @@ export const RemoteFilePane = forwardRef<
     forwardStackRef.current = []
     setBackStack([])
     setForwardStack([])
+    setSort(DEFAULT_SORT)
     pathRef.current = '/'
     void loadDirectory('/', 'replace')
     // target.id だけに依存させる。lastLocalPath 保存などで target 参照が変わっても
@@ -1181,6 +1205,8 @@ export const RemoteFilePane = forwardRef<
           entries={entries}
           directoryKey={path}
           paneKind="remote"
+          sort={sort}
+          onToggleSort={(key) => setSort((current) => nextSortState(current, key))}
           busy={busy}
           canDownloadToLocal={canDownloadToLocal}
           hasClipboard={hasClipboard}
@@ -1245,6 +1271,7 @@ const LocalFilePane = forwardRef<
   const [error, setError] = useState<Message | null>(null)
   const [backStack, setBackStack] = useState<string[]>([])
   const [forwardStack, setForwardStack] = useState<string[]>([])
+  const [sort, setSort] = useState<SortState>(DEFAULT_SORT)
   const pathRef = useRef(target.lastLocalPath ?? '/')
   const backStackRef = useRef<string[]>([])
   const forwardStackRef = useRef<string[]>([])
@@ -1283,6 +1310,8 @@ const LocalFilePane = forwardRef<
       setForwardStack(forwardStackRef.current)
       pathRef.current = nextPath
       setDirectory(nextDirectory)
+      // 同じパスの再読み込みでは選択中のソートを維持し、移動時だけ初期化する。
+      if (currentPath !== nextPath) setSort(DEFAULT_SORT)
       onRememberPath(nextPath)
     } catch (reason) {
       const message: Message = reason instanceof Error ? { raw: reason.message } : { key: 'pane.couldNotRead' }
@@ -1298,6 +1327,7 @@ const LocalFilePane = forwardRef<
     forwardStackRef.current = []
     setBackStack([])
     setForwardStack([])
+    setSort(DEFAULT_SORT)
     pathRef.current = target.lastLocalPath ?? '/'
     void loadDirectory(target.lastLocalPath, 'replace')
   }, [target.id])
@@ -1401,6 +1431,8 @@ const LocalFilePane = forwardRef<
           entries={directory.entries}
           directoryKey={directory.path}
           paneKind="local"
+          sort={sort}
+          onToggleSort={(key) => setSort((current) => nextSortState(current, key))}
           busy={busy}
           hasClipboard={hasClipboard}
           keyboardActive={keyboardActive}

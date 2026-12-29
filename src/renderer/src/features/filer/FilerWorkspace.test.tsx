@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { createDefaultSettings } from '../../../../shared/settings'
+import type { StorageEntry } from '../../../../shared/storage'
 import type { ConnectionTarget } from '../connection/connectionTypes'
 import {
   calculateSplitRatio,
@@ -33,6 +34,18 @@ const target: ConnectionTarget = {
   port: 22,
   username: 'user',
   rootPath: '/exports',
+}
+
+/**
+ * 表示中のファイル名をテーブルの行順で取得する。
+ *
+ * @param container 調べるペイン（省略時は画面全体）
+ * @returns 表示順のファイル名
+ */
+function visibleFileNames(container: HTMLElement = document.body): string[] {
+  return Array.from(container.querySelectorAll<HTMLTableRowElement>('tbody tr')).map(
+    (row) => row.cells[1].textContent?.trim() ?? ''
+  )
 }
 
 describe('RemoteFilePane', () => {
@@ -324,6 +337,111 @@ describe('RemoteFilePane', () => {
     expect(screen.getAllByRole('row')[1].textContent).toContain('bravo.txt')
     expect(screen.getAllByRole('row')[2].textContent).toContain('charlie.txt')
     expect(screen.getAllByRole('row')[3].textContent).toContain('alpha.txt')
+  })
+
+  it('ディレクトリを開くと更新日時の新しい順で表示する', async () => {
+    const listStorage = vi
+      .fn()
+      .mockResolvedValueOnce([
+        { name: 'older-dir', path: '/older-dir', type: 'directory', modifiedAt: '2026-01-01T00:00:00.000Z' },
+        { name: 'middle.txt', path: '/middle.txt', type: 'file', modifiedAt: '2026-06-01T00:00:00.000Z' },
+        { name: 'newer.txt', path: '/newer.txt', type: 'file', modifiedAt: '2026-12-01T00:00:00.000Z' },
+      ])
+      .mockResolvedValueOnce([
+        { name: 'old.txt', path: '/older-dir/old.txt', type: 'file', modifiedAt: '2025-01-01T00:00:00.000Z' },
+        { name: 'new.txt', path: '/older-dir/new.txt', type: 'file', modifiedAt: '2026-01-01T00:00:00.000Z' },
+      ])
+    Object.defineProperty(window, 'hedgeport', { configurable: true, value: { listStorage } })
+
+    render(<RemoteFilePane target={target} />)
+
+    expect(await screen.findByText('older-dir')).toBeTruthy()
+    expect(visibleFileNames()).toEqual(['newer.txt', 'middle.txt', 'older-dir'])
+    expect(screen.getByRole('columnheader', { name: /Modified/ }).getAttribute('aria-sort')).toBe('descending')
+
+    fireEvent.click(screen.getByRole('button', { name: /Name/ }))
+    expect(visibleFileNames()[0]).toBe('older-dir')
+    fireEvent.click(screen.getByRole('button', { name: /Modified/ }))
+    expect(visibleFileNames()).toEqual(['newer.txt', 'middle.txt', 'older-dir'])
+    fireEvent.click(screen.getByRole('button', { name: /Name/ }))
+    fireEvent.doubleClick(screen.getByText('older-dir').closest('tr')!)
+
+    expect(await screen.findByText('new.txt')).toBeTruthy()
+    expect(visibleFileNames()).toEqual(['new.txt', 'old.txt'])
+    expect(screen.getByRole('columnheader', { name: /Modified/ }).getAttribute('aria-sort')).toBe('descending')
+  })
+
+  it('リモート一覧の再読み込み後も選んだソート順を維持する', async () => {
+    const entries: StorageEntry[] = [
+      { name: 'alpha.txt', path: '/alpha.txt', type: 'file', modifiedAt: '2026-01-01T00:00:00.000Z' },
+      { name: 'beta.txt', path: '/beta.txt', type: 'file', modifiedAt: '2026-12-01T00:00:00.000Z' },
+    ]
+    let resolveReload: (value: StorageEntry[]) => void = () => undefined
+    const pendingReload = new Promise<StorageEntry[]>((resolve) => {
+      resolveReload = resolve
+    })
+    const listStorage = vi
+      .fn()
+      .mockResolvedValueOnce(entries)
+      .mockImplementationOnce(() => pendingReload)
+    Object.defineProperty(window, 'hedgeport', { configurable: true, value: { listStorage } })
+
+    render(<RemoteFilePane target={target} />)
+
+    expect(await screen.findByText('alpha.txt')).toBeTruthy()
+    expect(visibleFileNames()).toEqual(['beta.txt', 'alpha.txt'])
+    fireEvent.click(screen.getByRole('button', { name: /Name/ }))
+    expect(visibleFileNames()).toEqual(['alpha.txt', 'beta.txt'])
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reload directory' }))
+    expect(await screen.findByText('Loading remote files...')).toBeTruthy()
+    resolveReload([...entries].reverse())
+
+    await waitFor(() => expect(visibleFileNames()).toEqual(['alpha.txt', 'beta.txt']))
+    expect(screen.getByRole('columnheader', { name: /Name/ }).getAttribute('aria-sort')).toBe('ascending')
+  })
+
+  it('ローカル一覧の再読み込み後も選んだソート順を維持する', async () => {
+    const initialEntries: StorageEntry[] = [
+      { name: 'alpha.txt', path: '/work/alpha.txt', type: 'file', modifiedAt: '2026-01-01T00:00:00.000Z' },
+      { name: 'beta.txt', path: '/work/beta.txt', type: 'file', modifiedAt: '2026-06-01T00:00:00.000Z' },
+    ]
+    const listLocal = vi
+      .fn()
+      .mockResolvedValueOnce({ path: '/work', parentPath: '/', entries: initialEntries })
+      .mockResolvedValueOnce({
+        path: '/work',
+        parentPath: '/',
+        entries: [
+          { name: 'gamma.txt', path: '/work/gamma.txt', type: 'file', modifiedAt: '2026-12-01T00:00:00.000Z' },
+          ...initialEntries,
+        ],
+      })
+    Object.defineProperty(window, 'hedgeport', {
+      configurable: true,
+      value: { listStorage: vi.fn().mockResolvedValue([]), listLocal },
+    })
+    render(
+      <FilerWorkspace
+        target={{ ...target, lastLocalPath: '/work' }}
+        targets={[target]}
+        onSaveTarget={vi.fn()}
+        onDeleteTarget={vi.fn()}
+        onDisconnect={vi.fn()}
+      />
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show local files' }))
+    const localPane = screen.getByText('Local files').closest<HTMLElement>('.file-pane')!
+    expect(await within(localPane).findByText('alpha.txt')).toBeTruthy()
+    expect(visibleFileNames(localPane)).toEqual(['beta.txt', 'alpha.txt'])
+    fireEvent.click(within(localPane).getByRole('button', { name: /Name/ }))
+    expect(visibleFileNames(localPane)).toEqual(['alpha.txt', 'beta.txt'])
+
+    fireEvent.click(within(localPane).getByRole('button', { name: 'Reload directory' }))
+    expect(await within(localPane).findByText('gamma.txt')).toBeTruthy()
+    expect(visibleFileNames(localPane)).toEqual(['alpha.txt', 'beta.txt', 'gamma.txt'])
+    expect(within(localPane).getByRole('columnheader', { name: /Name/ }).getAttribute('aria-sort')).toBe('ascending')
   })
 
   it('S3 は初期ページで bucket をディレクトリ表示し、root では mutation を無効化する', async () => {
